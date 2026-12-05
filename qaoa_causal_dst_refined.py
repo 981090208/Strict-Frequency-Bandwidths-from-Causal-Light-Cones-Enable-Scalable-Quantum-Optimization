@@ -10,14 +10,14 @@ Key upgrades over the original notebook:
 4. Generalizes the old integer-only gcd compression into a rational/integer
    lattice-step compression. The old dst_mode="gcd" remains supported.
 5. Tightens semantics: the DST rule is marked exact only when the single-slice
-   spectrum lies on a rational frequency lattice inferred from local spectral
-   diameters. For generic irrational weights, exact DST-I is not guaranteed.
+   spectrum lies on an inferred rational lattice or on a supplied known common
+   frequency lattice. For incommensurate frequencies, exact DST-I is not certified.
 6. Adds extra experiments:
    - beta-side exactness
    - full-gradient exactness
    - actual-vs-bound spectral support report
    - fixed-instance shot-noise RMSE-vs-budget scaling
-   - exactness boundary suite (integer / rational / irrational)
+   - exactness boundary suite (integer / rational / commensurate irrational / incommensurate)
    - full-gradient scaling including beta terms
 """
 
@@ -176,17 +176,21 @@ def make_rational_weights(
     return out
 
 
-def make_irrational_weights(
+def make_commensurate_irrational_weights(
     G: nx.Graph,
-    irrational_value: float = float(np.sqrt(2.0)),
+    lattice_unit: float = float(np.sqrt(2.0)),
 ) -> Dict[Edge, float]:
-    """
-    Return a weight dictionary that is manifestly non-rational-lattice.
+    """Return irrational weights on one known common frequency lattice."""
+    return {e: float(lattice_unit) for e in edges_list(G)}
 
-    Using the same irrational value on every edge is enough to make the local
-    spectral spacings irrational, so exact DST-I certification should fail.
-    """
-    return {e: float(irrational_value) for e in edges_list(G)}
+
+def make_incommensurate_weights(G: nx.Graph) -> Dict[Edge, float]:
+    """Return deterministic weights containing both 1 and sqrt(2)."""
+    E = edges_list(G)
+    if len(E) < 2:
+        raise ValueError("The incommensurate boundary case requires at least two edges.")
+    pattern = (1.0, float(np.sqrt(2.0)))
+    return {e: pattern[i % 2] for i, e in enumerate(E)}
 
 
 def plot_graph_with_weights(G: nx.Graph, weights: Optional[Dict[Tuple[object, object], WeightLike]] = None, title: str = "Graph with edge weights") -> None:
@@ -464,6 +468,7 @@ def line_graph_contact_bandwidth_bound(
     R = p - ell
     w_float = weights_on_graph(G, weights, default=1.0, preserve_type=False)
     delta_float = {e: 2.0 * abs(float(w_float[e])) for e in E}
+    local_spacings_float = tuple(delta_float[e] for e in E)
 
     w_pres = weights_on_graph(G, weights, default=1, preserve_type=True)
     delta_fracs: Dict[Edge, Fraction] = {}
@@ -510,6 +515,7 @@ def line_graph_contact_bandwidth_bound(
         "max_vertex_support": int(winner["ball_vertex_size"]),
         "ball_edges": winner["ball_edges"],
         "ball_vertices": winner["ball_vertices"],
+        "local_spacings": local_spacings_float,
         "is_rational_spectrum": bool(spacing_info["is_rational"]),
         "all_local_spacings_integral": bool(spacing_info["all_integral"]),
         "freq_step_frac": spacing_info["freq_step_frac"],
@@ -549,6 +555,7 @@ def mixer_parameter_bandwidth_bound(
         site_spacings_pres = {v: mixer_site_spacings[v] for v in G.nodes()}
 
     site_spacings_float = {v: float(site_spacings_pres[v]) for v in G.nodes()}
+    local_spacings_float = tuple(site_spacings_float[v] for v in G.nodes())
 
     site_spacings_frac: Dict[object, Fraction] = {}
     rational_ok = True
@@ -632,6 +639,7 @@ def mixer_parameter_bandwidth_bound(
         "max_vertex_support": int(winner["ball_vertex_size"]),
         "ball_edges": winner["ball_edges"],
         "ball_vertices": winner["ball_vertices"],
+        "local_spacings": local_spacings_float,
         "is_rational_spectrum": bool(spacing_info["is_rational"]),
         "all_local_spacings_integral": bool(spacing_info["all_integral"]),
         "freq_step_frac": spacing_info["freq_step_frac"],
@@ -688,6 +696,7 @@ def dst_rule_from_bandinfo(
     *,
     dst_mode: str = "auto",
     exact: bool = True,
+    known_lattice_step: Optional[float] = None,
 ) -> Dict[str, object]:
     """
     Build a DST rule from a bandwidth-bound dict.
@@ -704,6 +713,9 @@ def dst_rule_from_bandinfo(
         General rational/integer lattice compression with c = freq_step_frac.
         This strictly generalizes the old "gcd" mode.
 
+    A positive known_lattice_step may be supplied in auto mode when a common
+    physical-frequency lattice is known analytically but is not rational.
+
     Exact-rule semantics
     --------------------
     The returned metadata reports whether the chosen mode certifies an exact
@@ -713,13 +725,29 @@ def dst_rule_from_bandinfo(
     if dst_mode not in ("paper", "gcd", "auto"):
         raise ValueError("dst_mode must be one of {'paper', 'gcd', 'auto'}")
 
+    supplied_lattice_step: Optional[float] = None
+    if known_lattice_step is not None:
+        if dst_mode != "auto":
+            raise ValueError("known_lattice_step is supported only with dst_mode='auto'.")
+        supplied_lattice_step = float(known_lattice_step)
+        if not np.isfinite(supplied_lattice_step) or supplied_lattice_step <= 0:
+            raise ValueError("known_lattice_step must be a finite positive number.")
+        local_spacings = np.asarray(info.get("local_spacings", ()), dtype=float)
+        if local_spacings.size:
+            ratios = local_spacings / supplied_lattice_step
+            if not np.all(np.isclose(ratios, np.rint(ratios), rtol=1e-10, atol=1e-10)):
+                raise ValueError("The supplied lattice step is incompatible with the local spectral spacings.")
+
     K_w = float(info["K_w"])
     K_frac = info.get("K_frac", None)
     all_integral = bool(info.get("all_local_spacings_integral", False))
     freq_step_frac = info.get("freq_step_frac", None)
     integer_lattice_step = info.get("integer_lattice_step", None)
 
-    if dst_mode == "paper":
+    if supplied_lattice_step is not None:
+        exact_rule = True
+        exact_reason = "exactness certified by a supplied known frequency-lattice step"
+    elif dst_mode == "paper":
         exact_rule = all_integral
         exact_reason = "integer-grid exactness requires all local spacings to be integral"
     elif dst_mode == "gcd":
@@ -730,58 +758,63 @@ def dst_rule_from_bandinfo(
         exact_reason = "auto mode certifies exactness only on an inferred rational frequency lattice"
 
     if K_w <= 0:
+        zero_step = supplied_lattice_step if supplied_lattice_step is not None else 1.0
         return {
             "coeffs": np.array([], dtype=float),
             "shifts": np.array([], dtype=float),
             "K_modes": 0,
-            "lattice_step": 1.0,
-            "lattice_step_frac": Fraction(1, 1),
+            "lattice_step": zero_step,
+            "lattice_step_frac": None if supplied_lattice_step is not None else Fraction(1, 1),
             "dst_mode": dst_mode,
             "exact_rule": True,
             "exact_rule_reason": "zero-bandwidth slice",
         }
 
-    if dst_mode == "paper":
-        if exact and not exact_rule:
-            raise ValueError(
-                "dst_mode='paper' is exact only when the slice frequencies lie on the integer grid. "
-                "Use dst_mode='auto' for rational lattices."
-            )
-        lattice_step_frac = Fraction(1, 1)
-    elif dst_mode == "gcd":
-        if integer_lattice_step is not None:
-            lattice_step_frac = Fraction(int(integer_lattice_step), 1)
-        elif all_integral:
-            lattice_step_frac = Fraction(1, 1)
-        else:
-            if exact:
+    if supplied_lattice_step is not None:
+        lattice_step = supplied_lattice_step
+        lattice_step_frac = None
+        K_modes = int(np.ceil(K_w / lattice_step - 1e-12))
+    else:
+        if dst_mode == "paper":
+            if exact and not exact_rule:
                 raise ValueError(
-                    "dst_mode='gcd' only supports integral spectra / integer lattice compression. "
+                    "dst_mode='paper' is exact only when the slice frequencies lie on the integer grid. "
                     "Use dst_mode='auto' for rational lattices."
                 )
             lattice_step_frac = Fraction(1, 1)
-    else:  # auto
-        if freq_step_frac is None:
-            if exact:
-                raise ValueError(
-                    "Cannot certify an exact DST-I rule because the inferred spectrum is not rational-lattice."
-                )
-            lattice_step_frac = Fraction(1, 1)
+        elif dst_mode == "gcd":
+            if integer_lattice_step is not None:
+                lattice_step_frac = Fraction(int(integer_lattice_step), 1)
+            elif all_integral:
+                lattice_step_frac = Fraction(1, 1)
+            else:
+                if exact:
+                    raise ValueError(
+                        "dst_mode='gcd' only supports integral spectra / integer lattice compression. "
+                        "Use dst_mode='auto' for rational lattices."
+                    )
+                lattice_step_frac = Fraction(1, 1)
+        else:  # auto
+            if freq_step_frac is None:
+                if exact:
+                    raise ValueError(
+                        "Cannot certify an exact DST-I rule because no common frequency lattice was inferred."
+                    )
+                lattice_step_frac = Fraction(1, 1)
+            else:
+                lattice_step_frac = Fraction(freq_step_frac)
+
+        if lattice_step_frac <= 0:
+            raise ValueError("Inferred lattice step must be positive.")
+
+        if K_frac is not None:
+            ratio = Fraction(K_frac, lattice_step_frac)
+            K_modes = ceil_fraction(ratio)
         else:
-            lattice_step_frac = Fraction(freq_step_frac)
-
-    if lattice_step_frac <= 0:
-        raise ValueError("Inferred lattice step must be positive.")
-
-    if K_frac is not None:
-        ratio = Fraction(K_frac, lattice_step_frac)
-        K_modes = ceil_fraction(ratio)
-    else:
-        K_modes = int(np.ceil(K_w / float(lattice_step_frac) - 1e-12))
+            K_modes = int(np.ceil(K_w / float(lattice_step_frac) - 1e-12))
+        lattice_step = float(lattice_step_frac)
 
     alpha, s = dst_I_weights(K_modes)
-
-    lattice_step = float(lattice_step_frac)
     coeffs = lattice_step * alpha
     shifts = s / lattice_step
 
@@ -1155,6 +1188,7 @@ def grad_dst_layer(
     param_type: str = "gamma",
     tol: float = 1e-12,
     max_denominator: int = 4096,
+    known_lattice_step: Optional[float] = None,
 ) -> Tuple[float, Dict[str, object]]:
     """
     Generic layer-local DST gradient for gamma- or beta-slices.
@@ -1168,7 +1202,12 @@ def grad_dst_layer(
         tol=tol,
         max_denominator=max_denominator,
     )
-    rule = dst_rule_from_bandinfo(info, dst_mode=dst_mode, exact=exact)
+    rule = dst_rule_from_bandinfo(
+        info,
+        dst_mode=dst_mode,
+        exact=exact,
+        known_lattice_step=known_lattice_step,
+    )
 
     K_modes = int(rule["K_modes"])
     if K_modes == 0:
@@ -2365,6 +2404,7 @@ def plot_equiv_scatter(
     """
     plt.rcParams.update({
         "font.family": "serif",
+        "font.serif": ["Times New Roman"],
         "mathtext.fontset": "stix",
         "font.size": 18,
         "axes.labelsize": 22,
@@ -2401,8 +2441,14 @@ def plot_equiv_scatter(
         s_norm = 1.0
         x = x_raw.copy()
         y = y_raw.copy()
-        xlabel = rf"Gate-level PSR {param_type}-gradient"
-        ylabel = rf"Layer-wise DST {param_type}-gradient"
+        if param_type == "gamma":
+            derivative_label = r"$\partial_{\gamma_\ell}F$"
+        elif param_type == "beta":
+            derivative_label = r"$\partial_{\beta_\ell}F$"
+        else:
+            raise ValueError("param_type must be 'gamma' or 'beta'")
+        xlabel = f"Gate-level PSR {derivative_label}"
+        ylabel = f"DST reconstruction {derivative_label}"
 
     if method == "maxabs" and normalize:
         lo, hi = -(1.0 + box_pad), +(1.0 + box_pad)
@@ -2433,7 +2479,7 @@ def plot_equiv_scatter(
         ax.set_yticks(ticks)
 
     ax.text(
-        0.98,
+        0.90,
         0.98,
         rf"$\max|\Delta|={max_dev:.2e}$",
         transform=ax.transAxes,
@@ -2474,15 +2520,19 @@ def exactness_boundary_case(
     seed: int = 1234,
     tol: float = 1e-12,
     max_denominator: int = 4096,
+    known_lattice_step: Optional[float] = None,
+    trials: int = 40,
 ) -> Dict[str, object]:
     """
-    Validate one exactness boundary case.
+    Validate one frequency-lattice boundary case over several random angles.
 
-    For integer / rational lattices, exact=True should certify and the DST
-    gradient should agree with gate-level PSR. For irrational weights,
-    exact=True should raise, while exact=False still returns a relaxed rule.
+    Exact DST-I certification is expected for integer, rational, and analytically
+    supplied commensurate lattices. Without a common frequency lattice, exact
+    certification must fail while exact=False still returns a relaxed rule.
     """
-    gammas, betas = sample_random_qaoa_angles(p, seed=seed, low=-0.8, high=0.8)
+    if trials <= 0:
+        raise ValueError("trials must be positive.")
+
     info = bandwidth_bound(
         G,
         p,
@@ -2492,14 +2542,51 @@ def exactness_boundary_case(
         tol=tol,
         max_denominator=max_denominator,
     )
-    relaxed_rule = dst_rule_from_bandinfo(info, dst_mode=dst_mode, exact=False)
+    relaxed_rule = dst_rule_from_bandinfo(
+        info,
+        dst_mode=dst_mode,
+        exact=False,
+        known_lattice_step=known_lattice_step,
+    )
 
     certified_exact = False
-    exact_error = None
-    exact_value = None
     exact_failure = None
     try:
-        exact_value, exact_meta = grad_dst_layer(
+        dst_rule_from_bandinfo(
+            info,
+            dst_mode=dst_mode,
+            exact=True,
+            known_lattice_step=known_lattice_step,
+        )
+        certified_exact = True
+    except ValueError as exc:
+        exact_failure = str(exc)
+
+    max_relaxed_error = 0.0
+    max_exact_error = 0.0
+    g_psr = 0.0
+    g_relaxed = 0.0
+    exact_value: Optional[float] = None
+    relaxed_meta: Dict[str, object] = {}
+    exact_meta: Optional[Dict[str, object]] = None
+
+    for trial_idx in range(trials):
+        gammas, betas = sample_random_qaoa_angles(
+            p,
+            seed=seed + 7919 * trial_idx,
+            low=-0.8,
+            high=0.8,
+        )
+        g_psr = grad_psr_layer(
+            G,
+            p,
+            ell,
+            gammas,
+            betas,
+            param_type=param_type,
+            weights=weights,
+        )
+        g_relaxed, relaxed_meta = grad_dst_layer(
             G,
             p,
             ell,
@@ -2507,67 +2594,62 @@ def exactness_boundary_case(
             betas,
             weights=weights,
             dst_mode=dst_mode,
-            exact=True,
+            exact=False,
             param_type=param_type,
             tol=tol,
             max_denominator=max_denominator,
+            known_lattice_step=known_lattice_step,
         )
-        certified_exact = True
-    except ValueError as exc:
-        exact_meta = None
-        exact_failure = str(exc)
+        max_relaxed_error = max(max_relaxed_error, float(abs(g_psr - g_relaxed)))
 
-    g_psr = grad_psr_layer(
-        G,
-        p,
-        ell,
-        gammas,
-        betas,
-        param_type=param_type,
-        weights=weights,
-    )
-    g_relaxed, relaxed_meta = grad_dst_layer(
-        G,
-        p,
-        ell,
-        gammas,
-        betas,
-        weights=weights,
-        dst_mode=dst_mode,
-        exact=False,
-        param_type=param_type,
-        tol=tol,
-        max_denominator=max_denominator,
-    )
-    relaxed_error = float(abs(g_psr - g_relaxed))
-    if certified_exact and exact_value is not None:
-        exact_error = float(abs(g_psr - exact_value))
+        if certified_exact:
+            exact_value, exact_meta = grad_dst_layer(
+                G,
+                p,
+                ell,
+                gammas,
+                betas,
+                weights=weights,
+                dst_mode=dst_mode,
+                exact=True,
+                param_type=param_type,
+                tol=tol,
+                max_denominator=max_denominator,
+                known_lattice_step=known_lattice_step,
+            )
+            max_exact_error = max(max_exact_error, float(abs(g_psr - exact_value)))
 
-    print(f"\n=== [Boundary {label}] param_type={param_type}, p={p}, ell={ell}, dst_mode={dst_mode}")
+    exact_error = max_exact_error if certified_exact else None
+
+    print(
+        f"\n=== [Boundary {label}] param_type={param_type}, p={p}, ell={ell}, "
+        f"dst_mode={dst_mode}, trials={trials}"
+    )
     print(f"    relaxed exact_rule flag = {bool(relaxed_rule['exact_rule'])}")
     print(f"    K_modes={int(relaxed_rule['K_modes'])}, lattice_step={float(relaxed_rule['lattice_step']):.12g}")
     if certified_exact:
-        print(f"    exact=True certified: yes, |PSR-DST_exact| = {exact_error:.3e}")
+        print(f"    exact=True certified: yes, max |PSR-DST_exact| = {exact_error:.3e}")
     else:
         print(f"    exact=True certified: no, reason: {exact_failure}")
-    print(f"    relaxed |PSR-DST_relaxed| = {relaxed_error:.3e}")
+    print(f"    max relaxed |PSR-DST_relaxed| = {max_relaxed_error:.3e}")
 
     return {
         "label": label,
         "param_type": param_type,
+        "trials": int(trials),
         "g_psr": float(g_psr),
         "g_dst_relaxed": float(g_relaxed),
         "g_dst_exact": float(exact_value) if exact_value is not None else None,
-        "relaxed_error": relaxed_error,
+        "relaxed_error": float(max_relaxed_error),
         "exact_error": exact_error,
         "certified_exact": bool(certified_exact),
         "exact_failure": exact_failure,
+        "known_lattice_step": known_lattice_step,
         "info": info,
         "relaxed_rule": relaxed_rule,
         "relaxed_meta": relaxed_meta,
         "exact_meta": exact_meta,
     }
-
 
 
 def exactness_boundary_suite(
@@ -2580,40 +2662,78 @@ def exactness_boundary_suite(
     tol: float = 1e-12,
     max_denominator: int = 4096,
     n_path: int = 8,
+    trials: int = 40,
 ) -> Dict[str, object]:
     """
-    Run three canonical boundary cases on one path graph:
-    - integer weights: exact auto-mode should succeed
-    - non-integer rational weights: exact auto-mode should still succeed
-    - irrational weights: exact auto-mode should refuse certification
+    Run four canonical frequency-lattice boundary cases on one path graph:
+    - integer weights: exact auto mode succeeds;
+    - noninteger rational weights: exact auto mode succeeds;
+    - commensurate irrational weights: a supplied common lattice is exact;
+    - incommensurate weights: exact auto mode refuses certification.
     """
     G = build_path_graph(n_path)
     cases = {
-        "integer": make_integer_weights(G, low=1, high=3, seed=seed + 11),
-        "rational": make_demo_rational_weights(G),
-        "irrational": make_irrational_weights(G),
+        "integer": {
+            "weights": make_integer_weights(G, low=1, high=3, seed=seed + 11),
+            "known_lattice_step": None,
+        },
+        "rational": {
+            "weights": make_demo_rational_weights(G),
+            "known_lattice_step": None,
+        },
+        "commensurate_irrational": {
+            "weights": make_commensurate_irrational_weights(G),
+            "known_lattice_step": 2.0 * float(np.sqrt(2.0)) if param_type == "gamma" else None,
+        },
+        "incommensurate": {
+            "weights": make_incommensurate_weights(G),
+            "known_lattice_step": None,
+        },
     }
 
     results = {}
-    for idx, (label, weights_case) in enumerate(cases.items()):
+    for idx, (label, case) in enumerate(cases.items()):
         results[label] = exactness_boundary_case(
             G,
             p=p,
             ell=ell,
             label=label,
             param_type=param_type,
-            weights=weights_case,
+            weights=case["weights"],
             dst_mode=dst_mode,
             seed=seed + 101 * idx,
             tol=tol,
             max_denominator=max_denominator,
+            known_lattice_step=case["known_lattice_step"],
+            trials=trials,
         )
+
+    if param_type == "gamma":
+        contact_edges = results["incommensurate"]["info"]["ball_edges"]
+        contact_weights = weights_on_graph(G, cases["incommensurate"]["weights"], preserve_type=False)
+        contact_values = np.asarray([float(contact_weights[e]) for e in contact_edges], dtype=float)
+        if not (
+            np.any(np.isclose(contact_values, 1.0, rtol=0.0, atol=1e-12))
+            and np.any(np.isclose(contact_values, np.sqrt(2.0), rtol=0.0, atol=1e-12))
+        ):
+            raise RuntimeError("The selected contact region does not contain both 1 and sqrt(2).")
+
+    expected_exact = {
+        "integer": True,
+        "rational": True,
+        "commensurate_irrational": True,
+        "incommensurate": param_type == "beta",
+    }
+    for label, should_certify in expected_exact.items():
+        if bool(results[label]["certified_exact"]) != should_certify:
+            raise AssertionError(
+                f"Unexpected exact-certification result for {param_type} case '{label}'."
+            )
 
     return {
         "graph": G,
         "results": results,
     }
-
 
 # ---------------------------------------------------------------------
 # Ready-to-run demonstration
