@@ -22,7 +22,14 @@ Usage:
 
 from __future__ import annotations
 
+import os
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+
 import argparse
+import concurrent.futures
 import itertools
 import json
 import sys
@@ -91,28 +98,37 @@ def dst1_rule(K: int, c_ell: float = 1.0) -> Tuple[np.ndarray, np.ndarray]:
 
 
 def largest_remainder_shots(weights_nonneg: Sequence[float], total_shots: int) -> np.ndarray:
-    """Allocate integer shots >= 1 summing strictly to total_shots via largest remainder."""
+    """Allocate integer shots >= 1 summing strictly to total_shots via exact constrained
+    proportional water-filling (active-set KKT solution) plus Hamilton largest-remainder rounding."""
     w = np.asarray(weights_nonneg, dtype=np.float64)
     L = w.size
     if total_shots < L:
         raise ValueError(f"total_shots={total_shots} must be >= number of settings L={L}.")
-    w = w / np.sum(w)
-    raw = w * float(total_shots)
-    alloc = np.maximum(1, np.floor(raw).astype(np.int64))
+    if total_shots == L:
+        return np.ones(L, dtype=np.int64)
+
+    fixed = np.zeros(L, dtype=bool)
+    alloc_cont = np.empty(L, dtype=np.float64)
+    while True:
+        rem_shots = int(total_shots) - int(np.sum(fixed))
+        w_act_sum = float(np.sum(w[~fixed]))
+        if w_act_sum <= 0.0:
+            alloc_cont[fixed] = 1.0
+            alloc_cont[~fixed] = float(rem_shots) / float(np.sum(~fixed))
+            break
+        alloc_cont[fixed] = 1.0
+        alloc_cont[~fixed] = (w[~fixed] / w_act_sum) * float(rem_shots)
+        newly_fixed = (~fixed) & (alloc_cont < 1.0 - 1e-12)
+        if not np.any(newly_fixed):
+            break
+        fixed |= newly_fixed
+
+    alloc = np.maximum(1, np.floor(alloc_cont + 1e-12).astype(np.int64))
     diff = int(total_shots) - int(np.sum(alloc))
     if diff > 0:
-        rem = raw - alloc
+        rem = alloc_cont - alloc
         order = np.argsort(-rem, kind="mergesort")
         alloc[order[:diff]] += 1
-    elif diff < 0:
-        rem = alloc - raw
-        order = np.argsort(-rem, kind="mergesort")
-        for idx in order:
-            while alloc[idx] > 1 and diff < 0:
-                alloc[idx] -= 1
-                diff += 1
-            if diff == 0:
-                break
     assert int(np.sum(alloc)) == int(total_shots)
     assert np.all(alloc >= 1)
     return alloc
@@ -315,16 +331,20 @@ class FastQAOASimulator:
     ) -> np.ndarray:
         return np.abs(self.shifted_states_layer_beta(gammas, betas, ell, shifts_signed)) ** 2
 
-    def gate_psr_states_gamma(self, gammas: Sequence[float], betas: Sequence[float], ell: int) -> np.ndarray:
+    def gate_psr_states_gamma(
+        self, gammas: Sequence[float], betas: Sequence[float], ell: int, selected_edges: Optional[Sequence[int]] = None
+    ) -> np.ndarray:
         p = len(gammas)
         psi = np.full((1, self.dim), 1.0 / np.sqrt(self.dim), dtype=np.complex128)
         for k in range(ell):
             psi = psi * np.exp(-1j * float(gammas[k]) * self.c_diag)[None, :]
             psi = self._apply_rx_batch(psi, float(betas[k]))
         psi_cost = psi * np.exp(-1j * float(gammas[ell]) * self.c_diag)[None, :]
-        phases_plus = np.exp(+1j * (np.pi / 4.0) * self.edge_zz)
-        phases_minus = np.exp(-1j * (np.pi / 4.0) * self.edge_zz)
-        interleaved = np.empty((2 * self.m, self.dim), dtype=np.complex128)
+        e_zz = self.edge_zz if selected_edges is None else self.edge_zz[np.asarray(selected_edges, dtype=np.int64)]
+        n_e = e_zz.shape[0]
+        phases_plus = np.exp(+1j * (np.pi / 4.0) * e_zz)
+        phases_minus = np.exp(-1j * (np.pi / 4.0) * e_zz)
+        interleaved = np.empty((2 * n_e, self.dim), dtype=np.complex128)
         interleaved[0::2] = psi_cost * phases_plus
         interleaved[1::2] = psi_cost * phases_minus
         psi_b = self._apply_rx_batch(interleaved, float(betas[ell]))
@@ -333,10 +353,14 @@ class FastQAOASimulator:
             psi_b = self._apply_rx_batch(psi_b, float(betas[k]))
         return psi_b
 
-    def gate_psr_probs_gamma(self, gammas: Sequence[float], betas: Sequence[float], ell: int) -> np.ndarray:
-        return np.abs(self.gate_psr_states_gamma(gammas, betas, ell)) ** 2
+    def gate_psr_probs_gamma(
+        self, gammas: Sequence[float], betas: Sequence[float], ell: int, selected_edges: Optional[Sequence[int]] = None
+    ) -> np.ndarray:
+        return np.abs(self.gate_psr_states_gamma(gammas, betas, ell, selected_edges=selected_edges)) ** 2
 
-    def gate_psr_states_beta(self, gammas: Sequence[float], betas: Sequence[float], ell: int) -> np.ndarray:
+    def gate_psr_states_beta(
+        self, gammas: Sequence[float], betas: Sequence[float], ell: int, selected_qubits: Optional[Sequence[int]] = None
+    ) -> np.ndarray:
         p = len(gammas)
         psi = np.full((1, self.dim), 1.0 / np.sqrt(self.dim), dtype=np.complex128)
         for k in range(ell):
@@ -344,18 +368,21 @@ class FastQAOASimulator:
             psi = self._apply_rx_batch(psi, float(betas[k]))
         psi = psi * np.exp(-1j * float(gammas[ell]) * self.c_diag)[None, :]
         psi_base = self._apply_rx_batch(psi, float(betas[ell]))
-        interleaved = np.empty((2 * self.n, self.dim), dtype=np.complex128)
-        for q in range(self.n):
-            interleaved[2 * q : 2 * q + 1] = self._apply_rx_single_qubit_batch(psi_base, q, +np.pi / 4.0)
-            interleaved[2 * q + 1 : 2 * q + 2] = self._apply_rx_single_qubit_batch(psi_base, q, -np.pi / 4.0)
+        q_list = range(self.n) if selected_qubits is None else list(selected_qubits)
+        interleaved = np.empty((2 * len(q_list), self.dim), dtype=np.complex128)
+        for idx_q, q in enumerate(q_list):
+            interleaved[2 * idx_q : 2 * idx_q + 1] = self._apply_rx_single_qubit_batch(psi_base, int(q), +np.pi / 4.0)
+            interleaved[2 * idx_q + 1 : 2 * idx_q + 2] = self._apply_rx_single_qubit_batch(psi_base, int(q), -np.pi / 4.0)
         psi_b = interleaved
         for k in range(ell + 1, p):
             psi_b = psi_b * np.exp(-1j * float(gammas[k]) * self.c_diag)[None, :]
             psi_b = self._apply_rx_batch(psi_b, float(betas[k]))
         return psi_b
 
-    def gate_psr_probs_beta(self, gammas: Sequence[float], betas: Sequence[float], ell: int) -> np.ndarray:
-        return np.abs(self.gate_psr_states_beta(gammas, betas, ell)) ** 2
+    def gate_psr_probs_beta(
+        self, gammas: Sequence[float], betas: Sequence[float], ell: int, selected_qubits: Optional[Sequence[int]] = None
+    ) -> np.ndarray:
+        return np.abs(self.gate_psr_states_beta(gammas, betas, ell, selected_qubits=selected_qubits)) ** 2
 
     def sample_maxcut_F_batch(
         self, probs_batch: np.ndarray, shots_per_row: np.ndarray, rng: np.random.Generator
@@ -495,7 +522,7 @@ def plot_scaling_figures(scaling_data: Dict[str, object]) -> None:
         )
         ax.loglog(
             m_arr, d["gamma_global_floor"], "-.", color="#2b2b2b", lw=1.45,
-            dashes=(5.0, 2.0, 1.2, 2.0), label="GPSR (global lower bound)", zorder=2
+            dashes=(5.0, 2.0, 1.2, 2.0), label="GPSR (global-cutoff lower bound)", zorder=2
         )
         ax.loglog(
             m_arr, d["gamma_causal"], "s-", color="#d95f02", lw=1.8, ms=5.4,
@@ -530,7 +557,7 @@ def plot_scaling_figures(scaling_data: Dict[str, object]) -> None:
         )
         ax.loglog(
             m_arr, y_floor, "-.", color="#2b2b2b", lw=1.45,
-            dashes=(5.0, 2.0, 1.2, 2.0), label="GPSR (global lower bound)", zorder=2
+            dashes=(5.0, 2.0, 1.2, 2.0), label="GPSR (global-cutoff lower bound)", zorder=2
         )
         ax.loglog(
             m_arr, d["full_causal"], "s-", color="#d95f02", lw=1.8, ms=5.4,
@@ -620,15 +647,100 @@ def _apply_hsdag_all(psi_batch: np.ndarray, n: int) -> np.ndarray:
     return buf
 
 
-def run_noncommuting_objective_benchmarks(trials: int = 40) -> Dict[str, object]:
-    """Verify Proposition S9 (SM Table S3): exact causal PSR on TFIM and XYZ+TF with
-    continuously sampled real couplings in [0.5, 1.5] on the unweighted commuting QAOA ansatz."""
-    print("\n[3/5] Running noncommuting objective exactness benchmarks (TFIM & XYZ+TF, n=14, p=3)...")
-    G = ref_mod.build_random_regular_graph(14, d=3, seed=42, ensure_connected=True)
+def _s1_trial_worker(args):
+    gs, bs = args
+    G = ref_mod.build_random_regular_graph(14, d=3, seed=123, ensure_connected=True)
+    W = ref_mod.make_integer_weights(G, low=1, high=3, seed=101)
+    gr = ref_mod.precompute_dst_rules_all_layers(G, 3, weights=W, dst_mode="auto", exact=True, param_type="gamma")
+    br = ref_mod.precompute_dst_rules_all_layers(G, 3, weights=W, dst_mode="auto", exact=True, param_type="beta")
+    gp_g, gp_b, _ = ref_mod.grad_psr_full(G, 3, gs, bs, weights=W)
+    gd_g, gd_b, _, _ = ref_mod.grad_dst_full(G, 3, gs, bs, weights=W, gamma_rules=gr, beta_rules=br)
+    ge_g, ge_b = [], []
+    for ell in range(3):
+        Kg = gr[ell]["K_modes"]
+        sg, ag = eqpsr_rule(Kg, c_ell=1.0 / float(gr[ell]["info"]["lattice_step"]))
+        ge_g.append(sum(
+            ak * (ref_mod.parameter_slice(G, 3, ell, gs[ell] + sk, gs, bs, param_type="gamma", weights=W)
+                  - ref_mod.parameter_slice(G, 3, ell, gs[ell] - sk, gs, bs, param_type="gamma", weights=W))
+            for ak, sk in zip(ag, sg)
+        ))
+        Kb = br[ell]["K_modes"]
+        sb, ab = eqpsr_rule(Kb, c_ell=1.0 / float(br[ell]["info"]["lattice_step"]))
+        ge_b.append(sum(
+            ak * (ref_mod.parameter_slice(G, 3, ell, bs[ell] + sk, gs, bs, param_type="beta", weights=W)
+                  - ref_mod.parameter_slice(G, 3, ell, bs[ell] - sk, gs, bs, param_type="beta", weights=W))
+            for ak, sk in zip(ab, sb)
+        ))
+    return (
+        float(np.max(np.abs(gp_g - np.array(ge_g)))),
+        float(np.max(np.abs(gp_b - np.array(ge_b)))),
+        float(np.max(np.abs(gp_g - gd_g))),
+        float(np.max(np.abs(gp_b - gd_b))),
+    )
+
+
+def run_sm_tables_s1_s2() -> Tuple[Dict[str, object], Dict[str, object]]:
+    """Compute dual-column (Causal PSR vs. Causal DST-I) results for SM Tables S1 and S2."""
+    print("\n[2b/5] Running SM Table S1 (integrated full gradient) and Table S2 (spectral boundaries)...")
+    rng = np.random.default_rng(1234)
+    s1_tasks = [([float(rng.uniform(-1.0, 1.0)) for _ in range(3)], [float(rng.uniform(-1.0, 1.0)) for _ in range(3)]) for _ in range(5)]
+    with concurrent.futures.ProcessPoolExecutor(max_workers=5) as ex:
+        s1_rows = list(ex.map(_s1_trial_worker, s1_tasks))
+    eq_g = max(r[0] for r in s1_rows)
+    eq_b = max(r[1] for r in s1_rows)
+    dst_g = max(r[2] for r in s1_rows)
+    dst_b = max(r[3] for r in s1_rows)
+    table_s1 = {
+        "causal_psr": {"cost_angles": eq_g, "mixer_angles": eq_b, "full_gradient": max(eq_g, eq_b)},
+        "causal_dst1": {"cost_angles": dst_g, "mixer_angles": dst_b, "full_gradient": max(dst_g, dst_b)},
+    }
+
+    G_p8 = ref_mod.build_path_graph(8)
+    table_s2: Dict[str, Dict[str, Dict[str, float]]] = {"gamma": {}, "beta": {}}
+    for param_type, base_seed in [("gamma", 1234), ("beta", 2234)]:
+        cases = {
+            "integer": (ref_mod.make_integer_weights(G_p8, low=1, high=3, seed=base_seed + 11), None),
+            "rational": (ref_mod.make_demo_rational_weights(G_p8), None),
+            "commensurate_irrational": (
+                ref_mod.make_commensurate_irrational_weights(G_p8),
+                2.0 * float(np.sqrt(2.0)) if param_type == "gamma" else None,
+            ),
+            "incommensurate": (ref_mod.make_incommensurate_weights(G_p8), None),
+        }
+        for idx, (label, (w_case, kls)) in enumerate(cases.items()):
+            info = ref_mod.bandwidth_bound(G_p8, 3, 1, param_type=param_type, weights=w_case)
+            is_exact = not (param_type == "gamma" and label == "incommensurate")
+            rule = ref_mod.dst_rule_from_bandinfo(info, dst_mode="auto", exact=is_exact, known_lattice_step=kls)
+            K = int(rule["K_modes"])
+            c_ell = 1.0 / float(rule["lattice_step"])
+            s_eq, a_eq = eqpsr_rule(K, c_ell=c_ell)
+            s_case = base_seed + 101 * idx
+            err_eq, err_dst = 0.0, 0.0
+            for t_idx in range(40):
+                gs, bs = ref_mod.sample_random_qaoa_angles(3, seed=s_case + 7919 * t_idx, low=-0.8, high=0.8)
+                g_psr = ref_mod.grad_psr_layer(G_p8, 3, 1, gs, bs, param_type=param_type, weights=w_case)
+                g_dst, _ = ref_mod.grad_dst_layer(
+                    G_p8, 3, 1, gs, bs, weights=w_case, dst_mode="auto", exact=is_exact,
+                    param_type=param_type, known_lattice_step=kls,
+                )
+                x0 = float(gs[1]) if param_type == "gamma" else float(bs[1])
+                g_eq = sum(
+                    ak * (ref_mod.parameter_slice(G_p8, 3, 1, x0 + sk, gs, bs, param_type=param_type, weights=w_case)
+                          - ref_mod.parameter_slice(G_p8, 3, 1, x0 - sk, gs, bs, param_type=param_type, weights=w_case))
+                    for ak, sk in zip(a_eq, s_eq)
+                )
+                err_eq = max(err_eq, float(abs(g_psr - g_eq)))
+                err_dst = max(err_dst, float(abs(g_psr - g_dst)))
+            table_s2[param_type][label] = {"causal_psr": err_eq, "causal_dst1": err_dst}
+    return table_s1, table_s2
+
+
+def _noncomm_trial_worker(args):
+    gammas, betas = args
+    G = nx.random_regular_graph(3, 14, seed=42)
     p = 3
     sim = FastQAOASimulator(G, weights=None)
     K_gamma, K_beta_eff = causal_cutoffs_unweighted(G, p)
-
     rng_coup = np.random.default_rng(202611)
     Jz_tfim = rng_coup.uniform(0.5, 1.5, size=sim.m)
     hx_tfim = rng_coup.uniform(0.5, 1.5, size=sim.n)
@@ -638,7 +750,6 @@ def run_noncommuting_objective_benchmarks(trials: int = 40) -> Dict[str, object]
         "diag_y": None,
         "norm_N": float(np.sum(np.abs(Jz_tfim)) + np.sum(np.abs(hx_tfim))),
     }
-
     Jx = rng_coup.uniform(0.5, 1.5, size=sim.m)
     Jy = rng_coup.uniform(0.5, 1.5, size=sim.m)
     Jz = rng_coup.uniform(0.5, 1.5, size=sim.m)
@@ -657,30 +768,48 @@ def run_noncommuting_objective_benchmarks(trials: int = 40) -> Dict[str, object]
             val = val + (np.abs(_apply_hsdag_all(psi_batch, sim.n)) ** 2) @ spec["diag_y"]
         return val / spec["norm_N"]
 
+    res_trial = {}
+    for ell in range(p):
+        Kg, Kb = K_gamma[ell], K_beta_eff[ell]
+        sg, ag = eqpsr_rule(Kg, c_ell=1.0)
+        sb, ab = eqpsr_rule(Kb, c_ell=0.5)
+        st_gate_g = sim.gate_psr_states_gamma(gammas, betas, ell)
+        st_c_g = sim.shifted_states_layer_gamma(gammas, betas, ell, np.concatenate([sg, -sg]))
+        st_gate_b = sim.gate_psr_states_beta(gammas, betas, ell)
+        st_c_b = sim.shifted_states_layer_beta(gammas, betas, ell, np.concatenate([sb, -sb]))
+        for name, spec in [("TFIM", tfim_spec), ("XYZ_TF", xyz_spec)]:
+            vg_gate = eval_obj(st_gate_g, spec)
+            g_ref = float(0.5 * np.sum(vg_gate[0::2] - vg_gate[1::2]))
+            vg_c = eval_obj(st_c_g, spec)
+            g_c = float(np.dot(ag, vg_c[:Kg] - vg_c[Kg:]))
+
+            vb_gate = eval_obj(st_gate_b, spec)
+            b_ref = float(np.sum(vb_gate[0::2] - vb_gate[1::2]))
+            vb_c = eval_obj(st_c_b, spec)
+            b_c = float(np.dot(ab, vb_c[:Kb] - vb_c[Kb:]))
+            res_trial[(name, ell)] = (abs(g_ref - g_c), abs(b_ref - b_c))
+    return res_trial
+
+
+def run_noncommuting_objective_benchmarks(trials: int = 40) -> Dict[str, object]:
+    """Verify Proposition S9 (SM Table S3): exact causal PSR on TFIM and XYZ+TF with
+    continuously sampled real couplings in [0.5, 1.5] on the unweighted commuting QAOA ansatz."""
+    print("\n[3/5] Running noncommuting objective exactness benchmarks (TFIM & XYZ+TF, n=14, p=3)...")
+    G = nx.random_regular_graph(3, 14, seed=42)
+    assert nx.is_connected(G)
+    p = 3
+    K_gamma, K_beta_eff = causal_cutoffs_unweighted(G, p)
     rng_params = np.random.default_rng(98765)
     param_list = [(rng_params.uniform(-0.9, 0.9, size=p), rng_params.uniform(-0.9, 0.9, size=p)) for _ in range(trials)]
 
-    out: Dict[str, object] = {"K_gamma": K_gamma, "K_beta_eff": K_beta_eff, "models": {}}
-    for name, spec in [("TFIM", tfim_spec), ("XYZ_TF", xyz_spec)]:
-        max_err_g, max_err_b = [], []
-        for ell in range(p):
-            Kg, Kb = K_gamma[ell], K_beta_eff[ell]
-            sg, ag = eqpsr_rule(Kg, c_ell=1.0)
-            sb, ab = eqpsr_rule(Kb, c_ell=0.5)
-            eg_max, eb_max = 0.0, 0.0
-            for gammas, betas in param_list:
-                vg_gate = eval_obj(sim.gate_psr_states_gamma(gammas, betas, ell), spec)
-                g_ref = float(0.5 * np.sum(vg_gate[0::2] - vg_gate[1::2]))
-                vg_c = eval_obj(sim.shifted_states_layer_gamma(gammas, betas, ell, np.concatenate([sg, -sg])), spec)
-                g_c = float(np.dot(ag, vg_c[:Kg] - vg_c[Kg:]))
-                eg_max = max(eg_max, abs(g_ref - g_c))
+    n_workers = min(14, max(1, (os.cpu_count() or 4) // 2))
+    with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers) as ex:
+        trial_dicts = list(ex.map(_noncomm_trial_worker, param_list))
 
-                vb_gate = eval_obj(sim.gate_psr_states_beta(gammas, betas, ell), spec)
-                b_ref = float(np.sum(vb_gate[0::2] - vb_gate[1::2]))
-                vb_c = eval_obj(sim.shifted_states_layer_beta(gammas, betas, ell, np.concatenate([sb, -sb])), spec)
-                b_c = float(np.dot(ab, vb_c[:Kb] - vb_c[Kb:]))
-                eb_max = max(eb_max, abs(b_ref - b_c))
-            max_err_g.append(eg_max); max_err_b.append(eb_max)
+    out: Dict[str, object] = {"K_gamma": K_gamma, "K_beta_eff": K_beta_eff, "models": {}}
+    for name in ["TFIM", "XYZ_TF"]:
+        max_err_g = [max(td[(name, ell)][0] for td in trial_dicts) for ell in range(p)]
+        max_err_b = [max(td[(name, ell)][1] for td in trial_dicts) for ell in range(p)]
         out["models"][name] = {
             "max_err_gamma_by_layer": max_err_g,
             "max_err_beta_by_layer": max_err_b,
@@ -747,8 +876,18 @@ def eval_slice_rmse_suite(
         "n_settings": 2 * m, "exact_mean": float(coeff_gate @ (probs_gate @ sim.f_diag)),
     }
 
+    RMSE_SCHEME_SEED_ID = {
+        "causal_eqpsr_wgt": 0,
+        "causal_eqpsr_unif": 1,
+        "causal_dst1_wgt": 2,
+        "causal_dst1_unif": 3,
+        "wierichs_eqpsr_wgt": 4,
+        "gate_psr": 5,
+    }
+
     out_curves: Dict[str, Dict[str, List[float]]] = {}
-    for idx_s, (name, sc) in enumerate(schemes.items()):
+    for name, sc in schemes.items():
+        seed_id = RMSE_SCHEME_SEED_ID[name]
         probs_mat = sc["probs"]
         coeffs = sc["coeffs"]
         B_rows = probs_mat.shape[0]
@@ -764,7 +903,7 @@ def eval_slice_rmse_suite(
         for idx_b, M_tot in enumerate(budgets):
             alloc = largest_remainder_shots(sc["alloc_w"], int(M_tot))
             var_theo = float(np.sum((coeffs ** 2) * (row_var / alloc)))
-            rng = np.random.default_rng(seed + 1009 * idx_s + 37 * idx_b)
+            rng = np.random.default_rng(seed + 1009 * seed_id + 37 * idx_b)
             ests = np.zeros(repeats, dtype=np.float64)
             for b in range(B_rows):
                 counts_rep = rng.multinomial(int(alloc[b]), p_cut_rows[b], size=repeats)
@@ -866,6 +1005,129 @@ def compute_noiseless_qaoa_optimum(sim: FastQAOASimulator, p: int, n_starts: int
     return best_r
 
 
+OPT_METHOD_SEED_ID = {
+    "causal_eqpsr": 0,
+    "causal_dst1": 1,
+    "stochastic_psr": 2,
+    "wierichs_eqpsr": 3,
+    "gate_psr": 4,
+    "spsa": 5,
+}
+
+
+def _opt_single_run_worker(args):
+    nodes_list, edges_list, p, M_comp, n_steps, lr, seed, method, m_id, run_id = args
+    G = nx.Graph()
+    G.add_nodes_from(nodes_list)
+    G.add_edges_from(edges_list)
+    sim = FastQAOASimulator(G)
+    kg_loc, kb_loc = causal_cutoffs_unweighted(G, p)
+    phi_w = wierichs_laplacian_bound(G)
+    M_step = 2 * p * M_comp
+
+    traj = np.zeros(n_steps + 1, dtype=np.float64)
+    rng_init = np.random.default_rng(1000 + run_id)
+    theta = rng_init.uniform(0.15, 0.55, size=2 * p).astype(np.float64)
+    rng_shot = np.random.default_rng(seed + 10007 * m_id + 97 * run_id)
+
+    psi0 = sim.forward_single(theta[:p], theta[p:])
+    traj[0] = float(np.sum((np.abs(psi0) ** 2) * sim.cut_int)) / float(sim.maxcut_val)
+    m_adam = np.zeros_like(theta)
+    v_adam = np.zeros_like(theta)
+    settings_per_step = 0
+
+    for step in range(1, n_steps + 1):
+        if method == "spsa":
+            ck = 0.15 / (step ** 0.101)
+            ak = 0.25 / ((step + 10.0) ** 0.602)
+            delta = rng_shot.choice([-1.0, 1.0], size=2 * p)
+            tp, tm = theta + ck * delta, theta - ck * delta
+            pp = np.abs(sim.forward_single(tp[:p], tp[p:])) ** 2
+            pm = np.abs(sim.forward_single(tm[:p], tm[p:])) ** 2
+            alloc2 = largest_remainder_shots(np.ones(2), M_step)
+            fh = sim.sample_maxcut_F_batch(np.stack([pp, pm], axis=0), alloc2, rng_shot)
+            g_vec = ((fh[0] - fh[1]) / (2.0 * ck)) / delta
+            theta = theta + ak * g_vec
+            settings_per_step = 2
+        else:
+            gammas, betas = theta[:p], theta[p:]
+            grad_g = np.zeros(p, dtype=np.float64)
+            grad_b = np.zeros(p, dtype=np.float64)
+            step_settings = 0
+
+            for ell in range(p):
+                if method == "gate_psr":
+                    probs_g = sim.gate_psr_probs_gamma(gammas, betas, ell)
+                    alloc_g = largest_remainder_shots(np.ones(2 * sim.m), M_comp)
+                    f_hat_g = sim.sample_maxcut_F_batch(probs_g, alloc_g, rng_shot)
+                    grad_g[ell] = float(0.5 * np.sum(f_hat_g[0::2] - f_hat_g[1::2]))
+                    step_settings += 2 * sim.m
+                elif method == "stochastic_psr":
+                    ke = kg_loc[ell]
+                    esel = rng_shot.choice(sim.m, size=ke, replace=False)
+                    probs_sel = sim.gate_psr_probs_gamma(gammas, betas, ell, selected_edges=esel)
+                    alloc_g = largest_remainder_shots(np.ones(2 * ke), M_comp)
+                    f_hat_g = sim.sample_maxcut_F_batch(probs_sel, alloc_g, rng_shot)
+                    grad_g[ell] = float(0.5 * np.sum(f_hat_g[0::2] - f_hat_g[1::2]) * (sim.m / float(ke)))
+                    step_settings += 2 * ke
+                else:
+                    if method == "causal_eqpsr":
+                        s_arr, a_arr = eqpsr_rule(kg_loc[ell], c_ell=1.0)
+                    elif method == "causal_dst1":
+                        s_arr, a_arr = dst1_rule(kg_loc[ell], c_ell=1.0)
+                    else:
+                        s_arr, a_arr = eqpsr_rule(phi_w, c_ell=1.0)
+                    K = len(s_arr)
+                    probs_raw = sim.shifted_probs_layer_gamma(gammas, betas, ell, np.concatenate([s_arr, -s_arr]))
+                    probs_inter = np.empty((2 * K, sim.dim), dtype=np.float64)
+                    probs_inter[0::2], probs_inter[1::2] = probs_raw[:K], probs_raw[K:]
+                    alloc_g = largest_remainder_shots(np.repeat(np.abs(a_arr), 2), M_comp)
+                    f_hat_g = sim.sample_maxcut_F_batch(probs_inter, alloc_g, rng_shot)
+                    grad_g[ell] = float(np.dot(a_arr, f_hat_g[0::2] - f_hat_g[1::2]))
+                    step_settings += 2 * K
+
+                if method == "gate_psr":
+                    probs_b = sim.gate_psr_probs_beta(gammas, betas, ell)
+                    alloc_b = largest_remainder_shots(np.ones(2 * sim.n), M_comp)
+                    f_hat_b = sim.sample_maxcut_F_batch(probs_b, alloc_b, rng_shot)
+                    grad_b[ell] = float(np.sum(f_hat_b[0::2] - f_hat_b[1::2]))
+                    step_settings += 2 * sim.n
+                elif method == "stochastic_psr":
+                    kv = kb_loc[ell]
+                    vsel = rng_shot.choice(sim.n, size=kv, replace=False)
+                    probs_sel_b = sim.gate_psr_probs_beta(gammas, betas, ell, selected_qubits=vsel)
+                    alloc_b = largest_remainder_shots(np.ones(2 * kv), M_comp)
+                    f_hat_b = sim.sample_maxcut_F_batch(probs_sel_b, alloc_b, rng_shot)
+                    grad_b[ell] = float(np.sum(f_hat_b[0::2] - f_hat_b[1::2]) * (sim.n / float(kv)))
+                    step_settings += 2 * kv
+                else:
+                    if method == "causal_eqpsr":
+                        s_arr, a_arr = eqpsr_rule(kb_loc[ell], c_ell=0.5)
+                    elif method == "causal_dst1":
+                        s_arr, a_arr = dst1_rule(kb_loc[ell], c_ell=0.5)
+                    else:
+                        s_arr, a_arr = eqpsr_rule(sim.n, c_ell=0.5)
+                    K = len(s_arr)
+                    probs_raw = sim.shifted_probs_layer_beta(gammas, betas, ell, np.concatenate([s_arr, -s_arr]))
+                    probs_inter = np.empty((2 * K, sim.dim), dtype=np.float64)
+                    probs_inter[0::2], probs_inter[1::2] = probs_raw[:K], probs_raw[K:]
+                    alloc_b = largest_remainder_shots(np.repeat(np.abs(a_arr), 2), M_comp)
+                    f_hat_b = sim.sample_maxcut_F_batch(probs_inter, alloc_b, rng_shot)
+                    grad_b[ell] = float(np.dot(a_arr, f_hat_b[0::2] - f_hat_b[1::2]))
+                    step_settings += 2 * K
+
+            settings_per_step = step_settings
+            g_vec = np.concatenate([grad_g, grad_b])
+            m_adam = 0.9 * m_adam + 0.1 * g_vec
+            v_adam = 0.999 * v_adam + 0.001 * (g_vec ** 2)
+            theta = theta + lr * (m_adam / (1.0 - 0.9 ** step)) / (np.sqrt(v_adam / (1.0 - 0.999 ** step)) + 1e-8)
+
+        psi_cur = sim.forward_single(theta[:p], theta[p:])
+        traj[step] = float(np.sum((np.abs(psi_cur) ** 2) * sim.cut_int)) / float(sim.maxcut_val)
+
+    return method, run_id, int(settings_per_step), traj
+
+
 def run_noisy_qaoa_optimization(
     G: nx.Graph,
     p: int,
@@ -882,120 +1144,29 @@ def run_noisy_qaoa_optimization(
     M_step = 2 * p * M_comp
 
     methods = ["causal_eqpsr", "causal_dst1", "stochastic_psr", "wierichs_eqpsr", "gate_psr", "spsa"]
+    nodes_list = list(G.nodes())
+    edges_list = list(G.edges())
+    tasks = [
+        (nodes_list, edges_list, p, M_comp, n_steps, lr, seed, method, OPT_METHOD_SEED_ID[method], run_id)
+        for method in methods
+        for run_id in range(n_runs)
+    ]
+
+    raw_trajs = {m: np.zeros((n_runs, n_steps + 1), dtype=np.float64) for m in methods}
+    sps_map: Dict[str, int] = {}
+    n_workers = min(14, max(1, (os.cpu_count() or 4) // 2))
+    with concurrent.futures.ProcessPoolExecutor(max_workers=n_workers) as ex:
+        for method, run_id, sps, traj in ex.map(_opt_single_run_worker, tasks):
+            raw_trajs[method][run_id] = traj
+            sps_map[method] = sps
+
     results_by_method: Dict[str, object] = {}
-
-    for m_idx, method in enumerate(methods):
-        trajectories = np.zeros((n_runs, n_steps + 1), dtype=np.float64)
-        settings_per_step = 0
-
-        for run_id in range(n_runs):
-            rng_init = np.random.default_rng(1000 + run_id)
-            theta = rng_init.uniform(0.15, 0.55, size=2 * p).astype(np.float64)
-            rng_shot = np.random.default_rng(seed + 10007 * m_idx + 97 * run_id)
-
-            psi0 = sim.forward_single(theta[:p], theta[p:])
-            trajectories[run_id, 0] = float(np.sum((np.abs(psi0) ** 2) * sim.cut_int)) / float(sim.maxcut_val)
-
-            m_adam = np.zeros_like(theta)
-            v_adam = np.zeros_like(theta)
-
-            for step in range(1, n_steps + 1):
-                if method == "spsa":
-                    ck = 0.15 / (step ** 0.101)
-                    ak = 0.25 / ((step + 10.0) ** 0.602)
-                    delta = rng_shot.choice([-1.0, 1.0], size=2 * p)
-                    tp, tm = theta + ck * delta, theta - ck * delta
-                    pp = np.abs(sim.forward_single(tp[:p], tp[p:])) ** 2
-                    pm = np.abs(sim.forward_single(tm[:p], tm[p:])) ** 2
-                    alloc2 = largest_remainder_shots(np.ones(2), M_step)
-                    fh = sim.sample_maxcut_F_batch(np.stack([pp, pm], axis=0), alloc2, rng_shot)
-                    g_vec = ((fh[0] - fh[1]) / (2.0 * ck)) / delta
-                    theta = theta + ak * g_vec
-                    settings_per_step = 2
-                else:
-                    gammas, betas = theta[:p], theta[p:]
-                    grad_g = np.zeros(p, dtype=np.float64)
-                    grad_b = np.zeros(p, dtype=np.float64)
-                    step_settings = 0
-
-                    for ell in range(p):
-                        if method == "gate_psr":
-                            probs_g = sim.gate_psr_probs_gamma(gammas, betas, ell)
-                            alloc_g = largest_remainder_shots(np.ones(2 * sim.m), M_comp)
-                            f_hat_g = sim.sample_maxcut_F_batch(probs_g, alloc_g, rng_shot)
-                            grad_g[ell] = float(0.5 * np.sum(f_hat_g[0::2] - f_hat_g[1::2]))
-                            step_settings += 2 * sim.m
-                        elif method == "stochastic_psr":
-                            ke = kg_loc[ell]
-                            esel = rng_shot.choice(sim.m, size=ke, replace=False)
-                            probs_all = sim.gate_psr_probs_gamma(gammas, betas, ell)
-                            rows_idx = np.empty(2 * ke, dtype=np.int64)
-                            rows_idx[0::2], rows_idx[1::2] = 2 * esel, 2 * esel + 1
-                            alloc_g = largest_remainder_shots(np.ones(2 * ke), M_comp)
-                            f_hat_g = sim.sample_maxcut_F_batch(probs_all[rows_idx], alloc_g, rng_shot)
-                            grad_g[ell] = float(0.5 * np.sum(f_hat_g[0::2] - f_hat_g[1::2]) * (sim.m / float(ke)))
-                            step_settings += 2 * ke
-                        else:
-                            if method == "causal_eqpsr":
-                                s_arr, a_arr = eqpsr_rule(kg_loc[ell], c_ell=1.0)
-                            elif method == "causal_dst1":
-                                s_arr, a_arr = dst1_rule(kg_loc[ell], c_ell=1.0)
-                            else:
-                                s_arr, a_arr = eqpsr_rule(phi_w, c_ell=1.0)
-                            K = len(s_arr)
-                            probs_raw = sim.shifted_probs_layer_gamma(gammas, betas, ell, np.concatenate([s_arr, -s_arr]))
-                            probs_inter = np.empty((2 * K, sim.dim), dtype=np.float64)
-                            probs_inter[0::2], probs_inter[1::2] = probs_raw[:K], probs_raw[K:]
-                            alloc_g = largest_remainder_shots(np.repeat(np.abs(a_arr), 2), M_comp)
-                            f_hat_g = sim.sample_maxcut_F_batch(probs_inter, alloc_g, rng_shot)
-                            grad_g[ell] = float(np.dot(a_arr, f_hat_g[0::2] - f_hat_g[1::2]))
-                            step_settings += 2 * K
-
-                        if method == "gate_psr":
-                            probs_b = sim.gate_psr_probs_beta(gammas, betas, ell)
-                            alloc_b = largest_remainder_shots(np.ones(2 * sim.n), M_comp)
-                            f_hat_b = sim.sample_maxcut_F_batch(probs_b, alloc_b, rng_shot)
-                            grad_b[ell] = float(np.sum(f_hat_b[0::2] - f_hat_b[1::2]))
-                            step_settings += 2 * sim.n
-                        elif method == "stochastic_psr":
-                            kv = kb_loc[ell]
-                            vsel = rng_shot.choice(sim.n, size=kv, replace=False)
-                            probs_all_b = sim.gate_psr_probs_beta(gammas, betas, ell)
-                            rows_idx = np.empty(2 * kv, dtype=np.int64)
-                            rows_idx[0::2], rows_idx[1::2] = 2 * vsel, 2 * vsel + 1
-                            alloc_b = largest_remainder_shots(np.ones(2 * kv), M_comp)
-                            f_hat_b = sim.sample_maxcut_F_batch(probs_all_b[rows_idx], alloc_b, rng_shot)
-                            grad_b[ell] = float(np.sum(f_hat_b[0::2] - f_hat_b[1::2]) * (sim.n / float(kv)))
-                            step_settings += 2 * kv
-                        else:
-                            if method == "causal_eqpsr":
-                                s_arr, a_arr = eqpsr_rule(kb_loc[ell], c_ell=0.5)
-                            elif method == "causal_dst1":
-                                s_arr, a_arr = dst1_rule(kb_loc[ell], c_ell=0.5)
-                            else:
-                                s_arr, a_arr = eqpsr_rule(sim.n, c_ell=0.5)
-                            K = len(s_arr)
-                            probs_raw = sim.shifted_probs_layer_beta(gammas, betas, ell, np.concatenate([s_arr, -s_arr]))
-                            probs_inter = np.empty((2 * K, sim.dim), dtype=np.float64)
-                            probs_inter[0::2], probs_inter[1::2] = probs_raw[:K], probs_raw[K:]
-                            alloc_b = largest_remainder_shots(np.repeat(np.abs(a_arr), 2), M_comp)
-                            f_hat_b = sim.sample_maxcut_F_batch(probs_inter, alloc_b, rng_shot)
-                            grad_b[ell] = float(np.dot(a_arr, f_hat_b[0::2] - f_hat_b[1::2]))
-                            step_settings += 2 * K
-
-                    settings_per_step = step_settings
-                    g_vec = np.concatenate([grad_g, grad_b])
-                    m_adam = 0.9 * m_adam + 0.1 * g_vec
-                    v_adam = 0.999 * v_adam + 0.001 * (g_vec ** 2)
-                    theta = theta + lr * (m_adam / (1.0 - 0.9 ** step)) / (np.sqrt(v_adam / (1.0 - 0.999 ** step)) + 1e-8)
-
-                psi_cur = sim.forward_single(theta[:p], theta[p:])
-                trajectories[run_id, step] = float(np.sum((np.abs(psi_cur) ** 2) * sim.cut_int)) / float(sim.maxcut_val)
-
+    for method in methods:
+        trajectories = raw_trajs[method]
         mean_traj = np.mean(trajectories, axis=0)
         sem_traj = np.std(trajectories, axis=0, ddof=1) / np.sqrt(n_runs)
         results_by_method[method] = {
-            "settings_per_step": int(settings_per_step),
+            "settings_per_step": int(sps_map[method]),
             "shots_per_step": int(M_step),
             "mean_r": mean_traj.tolist(),
             "sem_r": sem_traj.tolist(),
@@ -1062,7 +1233,7 @@ def plot_figure3_and_sm(
 
     n_steps = opt_rr14_p2["n_steps"]
     steps_arr = np.arange(n_steps + 1)
-    ax_c.axhline(opt_rr14_p2["r_opt_noiseless"], ls="--", lw=1.15, color="#333333", label="Noiseless optimum")
+    ax_c.axhline(opt_rr14_p2["r_opt_noiseless"], ls="--", lw=1.15, color="#333333", label="Noiseless reference")
     for key, ls_str, col, lbl, zord in [
         ("causal_eqpsr", "-", "#d95f02", "Causal PSR", 5),
         ("stochastic_psr", "--", "#6a51a3", "Stochastic PSR", 4),
@@ -1135,7 +1306,7 @@ def plot_figure3_and_sm(
         ns = opt_data["n_steps"]
         st = np.arange(ns + 1)
         for ax_cur in (ax_step, ax_cum):
-            ax_cur.axhline(opt_data["r_opt_noiseless"], ls="--", lw=1.15, color="#333333", label="Noiseless optimum")
+            ax_cur.axhline(opt_data["r_opt_noiseless"], ls="--", lw=1.15, color="#333333", label="Noiseless reference")
         for key, ls_str, col, lbl, zord in [
             ("causal_eqpsr", "-", "#d95f02", "Causal PSR", 6),
             ("causal_dst1", "-.", "#e6ab02", "Causal DST-I", 5),
@@ -1203,6 +1374,7 @@ def main() -> None:
     scaling_data = run_scaling_benchmarks(p=6, seed=1234)
     plot_scaling_figures(scaling_data)
     exact_data = run_exactness_scatter_data(seed=1234, trials=40)
+    sm_s1, sm_s2 = run_sm_tables_s1_s2()
     noncomm_data = run_noncommuting_objective_benchmarks(trials=40)
 
     print("\n[4/5] Running projective multinomial shot-noise RMSE benchmarks...")
@@ -1243,6 +1415,8 @@ def main() -> None:
     payload = {
         "scaling_p6": scaling_data,
         "exactness_rr14_p3_l2": exact_data,
+        "sm_table_s1": sm_s1,
+        "sm_table_s2": sm_s2,
         "noncommuting_objectives_rr14_p3": noncomm_data,
         "rmse_rr14_p3_l2": rmse_rr14_l2,
         "rmse_sm": rmse_sm_dict,

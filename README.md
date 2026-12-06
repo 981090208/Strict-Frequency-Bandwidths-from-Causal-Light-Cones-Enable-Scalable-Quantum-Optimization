@@ -19,10 +19,10 @@ A research-oriented toolkit for **QAOA (Quantum Approximate Optimization Algorit
 
 ## Reproducing All Manuscript & Supplemental Figures and Benchmarks
 
-Install dependencies in a standard Python 3.10+ environment:
+Install dependencies in a standard Python 3.10+ environment (`networkx==3.2.1` preserves the exact graph edge ordering used in the archived random-regular benchmarks):
 
 ```bash
-pip install numpy scipy networkx matplotlib
+pip install numpy scipy matplotlib "networkx==3.2.1"
 ```
 
 To regenerate all five publication figures (`figure2.pdf`, `figure3.pdf`, `figureS1_full_scaling.pdf`, `figureS2_rmse_panels.pdf`, `figureS3_noisy_opt_detail.pdf` under `figures/`) directly from the saved JSON benchmark log:
@@ -31,7 +31,7 @@ To regenerate all five publication figures (`figure2.pdf`, `figure3.pdf`, `figur
 python run_prr_revision_benchmarks.py --replot-from-json
 ```
 
-To run the complete simulation suite from scratch (circuit-setting scaling at `p=6`, integer-weight exactness validation, noncommuting TFIM and XYZ+TF exactness validation for SM Table S3, projective multinomial RMSE benchmarks including without-replacement Stochastic PSR and SPSA, and 20-initialization finite-shot QAOA MaxCut optimizations):
+To run the complete simulation suite from scratch (circuit-setting scaling at `p=6`, integer-weight exactness validation, SM Tables S1–S2 dual-column exactness & spectral-boundary tests, SM Table S3 noncommuting TFIM and XYZ+TF exactness validation, SM Table S4 projective multinomial RMSE benchmarks including without-replacement Stochastic PSR and SPSA, and SM Table S5 20-initialization finite-shot QAOA MaxCut optimizations):
 
 ```bash
 python run_prr_revision_benchmarks.py
