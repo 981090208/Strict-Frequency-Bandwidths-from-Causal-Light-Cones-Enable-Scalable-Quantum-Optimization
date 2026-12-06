@@ -25,7 +25,7 @@ Install dependencies in a standard Python 3.10+ environment (`networkx==3.2.1` p
 pip install numpy scipy matplotlib "networkx==3.2.1"
 ```
 
-To regenerate all five publication figures (`figure2.pdf`, `figure3.pdf`, `figureS1_full_scaling.pdf`, `figureS2_rmse_panels.pdf`, `figureS3_noisy_opt_detail.pdf` under `figures/`) directly from the saved JSON benchmark log:
+To regenerate all five benchmark figures (`figure2.pdf` through `figure6.pdf` under `figures/`, corresponding to Figs. 2–3 and Supplemental Figs. S1–S3) directly from the saved JSON benchmark log:
 
 ```bash
 python run_prr_revision_benchmarks.py --replot-from-json

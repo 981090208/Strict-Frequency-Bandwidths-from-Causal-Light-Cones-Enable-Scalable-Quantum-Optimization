@@ -9,10 +9,9 @@ Generates:
 1. ../figures/figure2.pdf                   -- Cost-angle gradient setting scaling (p=6) vs m
 2. ../figures/figure3.pdf                   -- (a) Exactness scatter, (b) Shot-noise RMSE vs M_tot,
                                                (c) Finite-shot QAOA MaxCut optimization vs cumulative settings
-3. ../figures/figureS1_full_scaling.pdf     -- Full-gradient (gamma + beta) setting scaling (p=6) vs m
-4. figures/figureS2_rmse_panels.pdf         -- Multi-graph shot-noise RMSE comparison (Causal PSR wgt/unif,
-                                               Causal DST-I, GPSR (global cutoff), Standard PSR, Stochastic PSR, SPSA)
-5. ../figures/figureS3_noisy_opt_detail.pdf -- Detailed finite-shot QAOA optimization (RR14 p=2 & Path14 p=3)
+3. ../figures/figure4.pdf -- Full-gradient (gamma + beta) setting scaling (p=6) vs m (SM Fig. S1)
+4. ../figures/figure5.pdf -- Multi-graph shot-noise RMSE comparison (SM Fig. S2)
+5. ../figures/figure6.pdf -- Detailed finite-shot QAOA optimization (RR14 p=2 & Path14 p=3, SM Fig. S3)
 6. prr_revision_benchmark_results.json      -- Complete numerical data log (including Table S3 TFIM & XYZ+TF)
 
 Usage:
@@ -574,7 +573,7 @@ def plot_scaling_figures(scaling_data: Dict[str, object]) -> None:
         ax.grid(True, which="major", ls=":", alpha=0.28)
         draw_topology_icon(ax, fam)
     fig_s1.subplots_adjust(wspace=0.07, left=0.07, right=0.99, bottom=0.17, top=0.89)
-    fig_s1.savefig(FIG_DIR / "figureS1_full_scaling.pdf")
+    fig_s1.savefig(FIG_DIR / "figure4.pdf")
     plt.close(fig_s1)
 
 
@@ -1296,7 +1295,7 @@ def plot_figure3_and_sm(
         frameon=True, facecolor="white", edgecolor="#cccccc", fontsize=8.0, columnspacing=1.0, handletextpad=0.4
     )
     fig_s2.subplots_adjust(wspace=0.22, left=0.065, right=0.99, bottom=0.16, top=0.81)
-    fig_s2.savefig(FIG_DIR / "figureS2_rmse_panels.pdf")
+    fig_s2.savefig(FIG_DIR / "figure5.pdf")
     plt.close(fig_s2)
 
     # Supplemental Material Figure S3
@@ -1346,7 +1345,7 @@ def plot_figure3_and_sm(
     _plot_s3_row(axes_s3[0, 0], axes_s3[0, 1], opt_rr14_p2, "(a) Random 3-regular versus iteration", "(b) Random 3-regular versus settings", 8400, (0.74, 0.905))
     _plot_s3_row(axes_s3[1, 0], axes_s3[1, 1], opt_path14_p3, "(c) 1D Chain versus iteration", "(d) 1D Chain versus settings", 9720, (0.58, 0.905))
     fig_s3.tight_layout(pad=1.35)
-    fig_s3.savefig(FIG_DIR / "figureS3_noisy_opt_detail.pdf")
+    fig_s3.savefig(FIG_DIR / "figure6.pdf")
     plt.close(fig_s3)
 
 
